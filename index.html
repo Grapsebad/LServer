@@ -1928,7 +1928,7 @@ function draw(ctx,board,camera,w,h,state){
     const [x,y]=atCoord(...ghost.coord);
     if(visible(x,y)){
       ctx.save();
-      if(ghost.erase)circle(ctx,x,y,s*.46,null,palette.analysis,Math.max(2,s*.06));
+      if(ghost.erase)newestRing(ctx,x,y,s,palette.analysis);
       else {ctx.globalAlpha=ghost.edit?.68:ghost.legal?1:.25;circle(ctx,x,y,s*.5,palette.face[ghost.player??board.turn]);}
       ctx.restore();
     }
@@ -2214,7 +2214,7 @@ function draw(ctx,board,camera,w,h,state){
     if(state.diagnostic)for(const item of items)if(item.index>=state.initialCount)label(...item.coord,board.colour[item.id]-1,item.index-state.initialCount+1);
   }
   if(ghost&&ghost.occupied&&ghost.edit){
-    if(ghost.erase)mark(ctx,...ghost.coord,TOP+.012,.46,camera,w,h,pal,null,pal.analysis,Math.max(2,s*.06));
+    if(ghost.erase)newestRing(ctx,...ghost.coord,camera,w,h,pal,pal.analysis);
     else disc(ctx,...ghost.coord,ghost.player??board.turn,camera,w,h,pal,ghost.edit?.68:ghost.legal?.84:.24);
   }
   if(state.analysis&&!real){
@@ -2905,7 +2905,8 @@ g.LaterisStageRecord={RecordView,WIDTH,profiles,value,difference};
 })(globalThis);
 </script>
 <script>// Online rooms are independent of the local active game and bot workers.
-// The server is authoritative; a submitted move is never applied speculatively.
+// The server is authoritative. A pending move uses a separate display board;
+// the confirmed Match, resume snapshot and exported records never contain it.
 "use strict";
 (function(g){
 const C=LaterisCore,S=LaterisSession,V=LaterisPresentation;
@@ -2922,10 +2923,15 @@ function endpoint(value){
 }
 function token(){return Array.from(crypto.getRandomValues(new Uint8Array(24)),b=>b.toString(16).padStart(2,"0")).join("");}
 function delay(ms){return new Promise(resolve=>setTimeout(resolve,ms));}
+function problem(kind,message,code){
+ const e=Error(message);e.kind=kind;if(code)e.code=code;return e;
+}
+function sameCoord(a,b){return !!a&&!!b&&a[0]===b[0]&&a[1]===b[1];}
 class Online{
  constructor(game,camera){
   this.g=game;this.camera=camera;this.autoFit=game.prefs.autoFit;this.match=null;this.state=null;this.desc=null;this.geometry=null;
   this.generation=0;this.aborters=new Set();this.pending=false;this.running=false;this.connected=false;this.lost=false;this.resultOpen=false;this.status="";this.error="";
+  this.action=null;this.preview=null;this.previewBoard=null;this.previewPly=0;this.syncNeeded=false;this.pollController=null;this.connectionDetail="";
   this.draft={total:60,first:"1",tie:false,seat:"0"};this.code="";
   let origin="";try{origin=endpoint(location.origin);}catch{}
   this.url=game.store.read("onlineEndpoint",origin)||origin;
@@ -2934,34 +2940,60 @@ class Online{
   this.resume=game.store.read("onlineResume",null);
   if(this.resume&&(!tokenRE.test(this.resume.token||"")||typeof this.resume.url!=="string"))this.resume=null;
  }
- setStatus(msg){this.status=msg;this.g.announce?.(msg);this.g.redraw();}
+ setStatus(msg,detail=""){this.status=msg;this.connectionDetail=detail;this.g.announce?.(msg);this.g.redraw();}
  setUrl(value){try{this.url=endpoint(value);this.g.store.write("onlineEndpoint",this.url);this.error="";}catch(e){this.error=e.message||"Enter a valid server address.";}this.g.redraw();}
  setCode(v){this.code=v.toUpperCase().replace(/\s/g,"");this.error="";this.g.redraw();}
  remember(){if(!this.desc)return;this.resume={...this.desc,snapshot:this.state};this.g.store.write("onlineResume",this.resume);}
  forget(){this.resume=null;this.g.store.write("onlineResume",null);}
  stop(){
   this.generation++;for(const c of this.aborters)c.abort();this.aborters.clear();
-  this.running=false;this.pending=false;this.connected=false;
+  this.running=false;this.pending=false;this.connected=false;this.action=null;this.syncNeeded=false;this.pollController=null;
+  this.clearPreview();this.previewBoard=null;this.previewPly=0;
  }
  enter(){
-  this.stop();this.match=null;this.state=null;this.desc=null;this.lost=false;this.resultOpen=false;this.error="";this.status="";
+  this.stop();this.match=null;this.state=null;this.desc=null;this.lost=false;this.resultOpen=false;this.error="";this.status="";this.connectionDetail="";
   this.g.cancelBot();this.g.clearAnalysis();this.g.leaveWorkspaces();this.g.scene="online";this.g.side=null;this.g.resetSide();this.g.modal=null;this.g.redraw();
  }
- async http(url,path,body,timeout=10000){
-  const ctrl=new AbortController();this.aborters.add(ctrl);const timer=setTimeout(()=>ctrl.abort(),timeout);
+ async http(url,path,body,timeout=10000,isPoll=false){
+  const ctrl=new AbortController();this.aborters.add(ctrl);if(isPoll)this.pollController=ctrl;
+  let expired=false;const timer=setTimeout(()=>{expired=true;ctrl.abort();},timeout);
   try{
-   const res=await fetch(url+path,{method:body?"POST":"GET",...(body?{headers:{"Content-Type":"application/json"},body:JSON.stringify(body)}:{}),cache:"no-store",signal:ctrl.signal});
-   let data;try{data=await res.json();}catch{throw Error("Waiting for the Lateris server.");}
-   if(data.protocol!==1||typeof data.instance!=="string")throw Error("This server does not support Lateris online v0.7.");
-   if(!data.ok){const e=Error(data.message||"The request was refused.");e.code=data.error;e.instance=data.instance;throw e;}
+   let res;
+   try{
+    res=await fetch(url+path,{method:body?"POST":"GET",...(body?{headers:{"Content-Type":"application/json"},body:JSON.stringify(body)}:{}),cache:"no-store",signal:ctrl.signal});
+   }catch(e){
+    if(expired)throw problem("timeout","The request timed out.");
+    if(ctrl.signal.aborted)throw problem("cancelled","The request was cancelled.");
+    throw problem("network","The browser could not reach the server. Check the connection or browser privacy settings.");
+   }
+   let data;try{data=await res.json();}catch(e){
+    if(expired)throw problem("timeout","The server response timed out.");
+    if(ctrl.signal.aborted)throw problem("cancelled","The request was cancelled.");
+    if([502,503,504].includes(res.status))throw problem("unavailable","Server temporarily unavailable (HTTP "+res.status+").");
+    if(!res.ok)throw problem([403,429].includes(res.status)?"access":"http","Server returned HTTP "+res.status+".");
+    throw problem("unexpected","The server returned a page instead of Lateris data.");
+   }
+   if(data?.protocol!==1||typeof data.instance!=="string"){
+    if([502,503,504].includes(res.status))throw problem("unavailable","Server temporarily unavailable (HTTP "+res.status+").");
+    if(!res.ok)throw problem([403,429].includes(res.status)?"access":"http","Server returned HTTP "+res.status+".");
+    throw problem("protocol","This address did not return the Lateris online protocol.");
+   }
+   if(!data.ok){const e=problem("rejected",data.message||"The request was refused.",data.error);e.instance=data.instance;throw e;}
    return data;
-  }finally{clearTimeout(timer);this.aborters.delete(ctrl);}
+  }finally{clearTimeout(timer);this.aborters.delete(ctrl);if(this.pollController===ctrl)this.pollController=null;}
  }
  async warm(epoch){
-  const end=Date.now()+95000;
+  const end=Date.now()+95000;let attempt=0;
   while(epoch===this.generation){
-   try{const h=await this.http(this.desc.url,"/health",null,8000);if(h.service!=="lateris")throw Error("Not a Lateris server.");return h;}
-   catch(e){if(epoch!==this.generation)return null;if(Date.now()>=end)throw Error("Could not contact the server. Check its address and try again.");this.setStatus("Waking the server… this can take about a minute.");await delay(2500);}
+   try{const h=await this.http(this.desc.url,"/health",null,8000);if(h.service!=="lateris")throw problem("protocol","This is not a Lateris server.");return h;}
+   catch(e){
+    if(epoch!==this.generation)return null;
+    if(["protocol","http","access","rejected"].includes(e.kind)||Date.now()>=end)throw e;
+    attempt++;
+    const waiting=e.kind==="unavailable"||e.kind==="unexpected";
+    this.setStatus(waiting?"Waiting for server…":"Retrying connection…","Health check "+attempt+": "+e.message+(waiting?" The service may be starting.":""));
+    await delay(2500);
+   }
   }
   return null;
  }
@@ -2984,18 +3016,19 @@ class Online{
    await this.connect();
   }catch(e){this.error=e.message;this.g.redraw();}
  }
- async send(type,extra={},timeout=10000){
+ async send(type,extra={},timeout=10000,isPoll=false){
   const {url,token,room,instance}=this.desc;
-  return this.http(url,"/api/v1",{type,token,room,instance,...extra},timeout);
+  return this.http(url,"/api/v1",{type,token,room,instance,...extra},timeout,isPoll);
  }
  async connect(){
-  this.stop();const epoch=this.generation;this.running=true;this.pending=true;this.lost=false;this.error="";this.setStatus("Connecting…");
+  this.stop();const epoch=this.generation;this.running=true;this.pending=true;this.lost=false;this.error="";this.setStatus("Checking server…","Contacting the server health check.");
   try{
    const h=await this.warm(epoch);if(!h||epoch!==this.generation)return;
    if(this.desc.instance&&h.instance!==this.desc.instance){const e=Error("The server has restarted. This room is no longer available.");e.code="server_restarted";throw e;}
    // Store the server identity before creation/join so that a retry after
    // server restart cannot silently bind to an unrelated room.
    this.desc.instance=h.instance;this.remember();
+   this.setStatus(this.desc.intent==="create"?"Creating room…":this.desc.intent==="join"?"Joining room…":"Reconnecting to room…","Health check succeeded. Waiting for room confirmation.");
    const d=await this.send(this.desc.intent||"poll",this.desc.intent==="create"?{settings:this.desc.settings}:this.desc.intent==="join"?{}:{since:0});
    if(epoch!==this.generation)return;
    this.accept(d);this.pending=false;
@@ -3005,7 +3038,7 @@ class Online{
    if(epoch!==this.generation)return;this.pending=false;this.running=false;this.connected=false;
    if(terminalErrors.has(e.code)&&this.state)this.markLost(e.message);
    else if(e.code){this.error=e.message;this.setStatus("");if(!this.state)this.forget();}
-   else{this.error=e.message||"Connection interrupted.";this.setStatus("Connection interrupted. Resume to retry.");}
+   else{this.error=e.message||"Connection interrupted.";const stage=this.status==="Checking server…"||this.status==="Waiting for server…"||this.status==="Retrying connection…"?"Health check":"Room request";this.setStatus("Connection not confirmed. Resume to retry.",stage+": "+this.error);}
    this.g.redraw();
   }
  }
@@ -3040,8 +3073,9 @@ class Online{
    }
   }
   const previous=this.state;this.state=s;this.connected=live;this.lost=false;this.desc.room=s.room;this.desc.intent=null;
+  if(live)this.resolveActionFromState(s);
   if(s.phase==="finished"&&previous?.phase!=="finished"){
-   this.resultOpen=true;this.save(false);
+   this.clearPreview();this.previewBoard=null;this.previewPly=0;this.resultOpen=true;this.save(false);
    if(live)this.forget();else this.remember();
   }else if(s.phase!=="finished")this.remember();
   if(live&&s.phase!=="waiting"&&this.g.scene==="online"){
@@ -3051,41 +3085,113 @@ class Online{
  }
  accept(d){
   if(this.desc.instance&&d.instance!==this.desc.instance){const e=Error("The server restarted. This room is no longer available.");e.code="server_restarted";throw e;}
-  this.desc.instance=d.instance;this.apply(d.state,true);this.error="";this.setStatus("");
+  this.desc.instance=d.instance;this.apply(d.state,true);this.error="";if(!this.syncNeeded)this.setStatus("");
  }
  async poll(epoch){
   while(epoch===this.generation&&this.running&&this.state?.phase!=="finished"&&!this.lost){
-   try{const d=await this.send("poll",{since:this.state.revision},32000);if(epoch!==this.generation)return;this.accept(d);}
-   catch(e){if(epoch!==this.generation)return;this.connected=false;if(terminalErrors.has(e.code)){this.markLost(e.message);return;}this.setStatus("Connection interrupted. Reconnecting…");await delay(2200);}
+   const fresh=this.syncNeeded;
+   try{
+    const d=await this.send("poll",{since:fresh?0:this.state.revision},fresh?10000:32000,true);
+    if(epoch!==this.generation)return;
+    if(fresh)this.syncNeeded=false;
+    this.accept(d);
+   }catch(e){
+    if(epoch!==this.generation)return;
+    if(this.syncNeeded&&!fresh&&e.kind==="cancelled")continue;
+    if(terminalErrors.has(e.code)){this.markLost(e.message);return;}
+    if(fresh)this.syncNeeded=true;
+    this.connected=false;this.clearPreview();
+    this.setStatus("Connection interrupted. Reconnecting…","Room update: "+e.message);
+    await delay(2200);
+   }
   }
   if(epoch===this.generation){this.running=false;this.g.redraw();}
+ }
+ // A view-only board reuses the same engine. Its one tentative move is
+ // undone before it is reused; confirmed Match and storage stay untouched.
+ get viewMatch(){return this.preview?.view||this.match;}
+ get viewGeometry(){return this.preview?.geometry||this.geometry;}
+ showPreview(coord){
+  const m=this.match,ply=m.records.length;
+  this.clearPreview(false);
+  let b=this.previewBoard;
+  try{
+   if(!b||this.previewPly>ply){
+    b=new C.Board(m.board.snapshot());this.previewBoard=b;this.previewPly=ply;
+   }
+   while(this.previewPly<ply){
+    const r=m.records[this.previewPly];if(!b.play(b.id(r.q,r.r)))throw Error("Preview history differs.");
+    this.previewPly++;
+   }
+   if(b.turn!==m.board.turn||b.scores.some((n,i)=>n!==m.board.scores[i]))throw Error("Preview score differs.");
+   if(!b.play(b.id(...coord)))throw Error("Preview move is not legal.");
+   // If geometry construction fails, never leave a mutated cache behind.
+   this.preview={view:{board:b,settings:m.settings,setup:m.setup,cursor:m.cursor+1,legal:b.legal()},geometry:V.decorations(b)};
+   this.g.mouse=null;this.g.focusedCell=-1;
+   if(this.autoFit)this.g.fitWorkspace(b,this.camera,1280);
+  }catch{this.preview=null;this.previewBoard=null;this.previewPly=0;}
+ }
+ clearPreview(fit=true){
+  if(!this.preview)return;
+  this.preview=null;this.previewBoard.undo();
+  if(fit&&this.autoFit&&this.match)this.g.fitWorkspace(this.match.board,this.camera,1280);
+ }
+ resolveActionFromState(s){
+  const a=this.action;
+  if(!a)return;
+  if(a.type==="move"&&(s.moves.length>a.ply||s.phase==="finished")){
+   const accepted=sameCoord(s.moves[a.ply],a.coord);
+   this.clearPreview(!accepted);this.action=null;this.pending=false;
+   if(!accepted)this.g.flash("The position changed before your move was accepted.");
+  }else if(a.type==="resign"&&s.phase==="finished"){this.action=null;this.pending=false;}
+ }
+ requestSync(msg,detail){
+  this.clearPreview();this.connected=false;this.syncNeeded=true;
+  this.setStatus(msg,detail);this.pollController?.abort();
  }
  markLost(msg){
   this.stop();this.lost=true;this.resultOpen=true;this.error=msg;this.setStatus(msg);if(this.match){this.g.scene="online-match";this.g.side=null;this.g.resetSide();this.g.modal=null;this.save(false);}else this.forget();
  }
- get canPlace(){return this.connected&&!this.lost&&!this.pending&&this.state?.phase==="playing"&&this.state.connected.every(Boolean)&&this.match?.board.turn===this.state.seat;}
+ get canPlace(){return this.connected&&!this.lost&&!this.pending&&!this.syncNeeded&&this.state?.phase==="playing"&&this.state.connected.every(Boolean)&&this.match?.board.turn===this.state.seat;}
  get finished(){return this.state?.phase==="finished";}
  get text(){
   if(this.lost)return "Room unavailable";
   if(this.finished)return win(this.state.result.winner)+(this.state.result.reason==="resigned"?" by resignation":"");
-  if(!this.connected)return this.status||"Connecting…";
+  if(this.syncNeeded||!this.connected)return this.status||"Connecting…";
   if(this.state?.phase==="waiting")return "Waiting for opponent…";
+  if(this.action?.type==="move")return "Confirming move…";
+  if(this.action?.type==="resign")return "Confirming resignation…";
   if(!this.state?.connected[1-this.state.seat])return "Opponent disconnected";
-  if(this.pending)return "Sending move…";
   return this.state.turn===this.state.seat?"Your turn · "+colour(this.state.seat):"Opponent's turn · "+colour(this.state.turn);
  }
  async act(type,extra={}){
-  if(this.pending||!this.desc||this.lost)return;
-  const epoch=this.generation;this.pending=true;this.g.redraw();
-  try{const d=await this.send(type,extra);if(epoch===this.generation)this.accept(d);}
-  catch(e){if(epoch!==this.generation)return;if(terminalErrors.has(e.code))this.markLost(e.message);else{if(!e.code){this.connected=false;this.setStatus("Connection interrupted. Checking the board…");}this.g.flash(e.code?e.message:"Move or request not confirmed. Waiting for the server.");}}
-  finally{if(epoch===this.generation){this.pending=false;this.g.redraw();}}
+  if(this.pending||this.syncNeeded||!this.desc||this.lost)return;
+  const epoch=this.generation,action={type,...extra};this.action=action;this.pending=true;
+  if(type==="move")this.showPreview(extra.coord);
+  this.g.redraw();
+  try{
+   const d=await this.send(type,extra);
+   if(epoch===this.generation&&this.action===action)this.accept(d);
+  }catch(e){
+   // A poll may already have confirmed this action (even if its POST
+   // response failed). In that case this response is no longer relevant.
+   if(epoch!==this.generation||this.action!==action)return;
+   if(terminalErrors.has(e.code)){this.markLost(e.message);return;}
+   const rejected=e.kind==="rejected"&&e.code!=="server_error";
+   const msg=rejected?"Request rejected. Checking board…":"Request not confirmed. Checking board…";
+   this.requestSync(msg,e.message);
+   this.g.flash(rejected?e.message:"Request not confirmed. Checking the last confirmed position.");
+  }finally{
+   if(epoch===this.generation&&this.action===action){
+    this.clearPreview();this.action=null;this.pending=false;this.g.redraw();
+   }
+  }
  }
  move(coord){
   if(!this.canPlace||!coord)return;
   const id=V.cellId(this.match.board,...coord);
   if(id===null||!this.match.legalSet.has(id)){this.g.flash(this.match.legal.rules.mandatory?"Block one of the marked threats.":"This placement is not available.");return;}
-  this.act("move",{coord,ply:this.state.moves.length});
+  this.act("move",{coord:[...coord],ply:this.state.moves.length});
  }
  record(){
   if(!this.match)return null;
@@ -3115,7 +3221,7 @@ class Online{
    try{const {snapshot,...d}=this.resume;this.desc=d;this.apply(snapshot,false);if(this.match)this.lost=true;}catch{}
   }
   if(this.match&&!this.finished){this.lost=true;this.save(false);}
-  this.stop();this.forget();this.desc=null;this.state=null;this.match=null;this.lost=false;this.error="";this.status="";this.g.redraw();
+  this.stop();this.forget();this.desc=null;this.state=null;this.match=null;this.lost=false;this.error="";this.status="";this.connectionDetail="";this.g.redraw();
  }
  async copyCode(link=false){
   const code=this.state?.room;if(!code)return;
@@ -3194,7 +3300,7 @@ class Game{
   syncCamera(cam){cam.projection=this.prefs.projection;cam.pitch=this.prefs.pitch;}
   get isBoardScene(){return ["match","sandbox","exercise","record","online-match"].includes(this.scene)&&!!this.viewBoard;}
   get viewOwner(){return this.scene==="sandbox"?this.sandbox:this.scene==="exercise"?this.learning:this.scene==="record"?this.recordView:this.scene==="online-match"?this.online:this;}
-  get viewMatch(){return this.scene==="exercise"?this.learning.match:this.scene==="match"?this.match:this.scene==="record"?this.recordView?.match:this.scene==="online-match"?this.online.match:null;}
+  get viewMatch(){return this.scene==="exercise"?this.learning.match:this.scene==="match"?this.match:this.scene==="record"?this.recordView?.match:this.scene==="online-match"?this.online.viewMatch:null;}
   get viewBoard(){return this.scene==="sandbox"?this.sandbox.board:this.viewMatch?.board;}
   get viewCamera(){return this.viewOwner===this?this.boardCamera:this.viewOwner.camera;}
   get viewWidth(){return this.scene==="sandbox"?886:this.scene==="exercise"?840:this.scene==="record"?(this.recordView?.menuOpen?LaterisStageRecord.WIDTH:W):W;}
@@ -3224,11 +3330,11 @@ class Game{
       if(this.autoFit&&this.match)this.fitWorkspace(this.match.board,this.boardCamera,W);
       if(this.sandbox.autoFit)this.fitWorkspace(this.sandbox.board,this.sandbox.camera,886);
       if(this.learning.autoFit&&this.learning.match)this.learning.render();
-      if(this.online.autoFit&&this.online.match)this.fitWorkspace(this.online.match.board,this.online.camera,W);
+      if(this.online.autoFit&&this.online.match)this.fitWorkspace(this.online.viewMatch.board,this.online.camera,W);
       for(const r of this.recordSessions.values())if(r.autoFit)r.fit();
       V.fitCamera(this.heroCamera,this.hero.pieces.map(i=>this.hero.coord(i)),720,720);
     }
-    if(key==="autoFit"){this.online.autoFit=next.autoFit;if(this.online.autoFit&&this.online.match)this.fitWorkspace(this.online.match.board,this.online.camera,W);this.autoFit=next.autoFit;if(this.autoFit&&this.match)this.fitWorkspace(this.match.board,this.boardCamera,W);}
+    if(key==="autoFit"){this.online.autoFit=next.autoFit;if(this.online.autoFit&&this.online.match)this.fitWorkspace(this.online.viewMatch.board,this.online.camera,W);this.autoFit=next.autoFit;if(this.autoFit&&this.match)this.fitWorkspace(this.match.board,this.boardCamera,W);}
     this.redraw();
   }
   leaveWorkspaces(){this.recordView?.leave();this.learning.leave();this.sandbox.finishStroke();this.sandbox.revision++;this.mouse=null;this.focusedCell=-1;}
@@ -3639,7 +3745,7 @@ class StageUI{
   // its focal length or zoom. Its centre follows the open board area.
   c.save();c.translate(-a.boardOffset,0);
   V.draw(c,b,a.viewCamera,W,H,{diagnostic:p.view==="diagnostic",realistic:p.view==="realistic",showBoth:p.showBoth,
-   geometry:a.viewOwner.geometry,initialCount:m.setup.pieces.length,last,theme:p.theme,ghost:a.ghost(),showLegal:p.showLegal,legalMoves:m.legal.moves});
+   geometry:a.scene==="online-match"?a.online.viewGeometry:a.viewOwner.geometry,initialCount:m.setup.pieces.length,last,theme:p.theme,ghost:a.ghost(),showLegal:p.showLegal,legalMoves:m.legal.moves});
   c.restore();
  }
  sceneBase(){
@@ -3648,6 +3754,9 @@ class StageUI{
   c.beginPath();c.rect(0,0,720,H);c.clip();
   V.draw(c,a.hero,a.heroCamera,720,H,{geometry:a.heroGeometry,initialCount:2,theme:a.prefs.theme,last:null});
   c.restore();
+  this.rect(824,621,425,78,p.panel,8);
+  this.text("Example position",842,642,24,p.strong,{bold:true});
+  this.text("Red "+a.hero.scores[0]+"  ·  White "+a.hero.scores[1]+"  ·  "+a.hero.pieces.length+" pieces",842,675,23,p.muted);
   this.rect(0,0,560,H,p.panel);
   this.rect(550,0,10,H,p.accent);
  }
@@ -3669,7 +3778,7 @@ class StageUI{
   this.button("library","Game library",x,y,w,49,()=>a.openLibrary(),{align:"left",size:30});y+=57;
   this.button("settings","Settings",x,y,228,50,()=>a.openSettings(),{size:26});
   this.button("fullscreen","Fullscreen",x+246,y,228,50,()=>this.input.fullscreen(),{size:26});
-  this.text("v0.7",42,680,20,p.muted);
+  this.text("v0.7.2",42,680,20,p.muted);
  }
  setup(){
   const a=this.g,d=a.draft,p=this.p;
@@ -3756,7 +3865,7 @@ class StageUI{
   this.circle(105,666,9,pal.face[1]);this.text(b.scores[1],120,666,24,p.text,{bold:true});
   this.text(placed+" / "+total,28,690,21,p.muted);
   if(!b.finished()&&!(a.scene==="online-match"&&(a.online.finished||a.online.lost)))this.circle(198,685,10,pal.face[b.turn]);
-  else this.text("End",198,689,20,p.muted,{align:"right"});
+  else this.text(a.scene==="online-match"&&a.online.preview?"…":"End",198,689,20,p.muted,{align:"right"});
   this.region("hud",15,647,208,58,null,{disabled:true});
   if(a.scene==="match"&&a.botPending()&&(a.paused||a.client.busy||a.timer!==null)&&!a.side){
     const txt=a.paused?"Paused":"Thinking…";
@@ -4132,7 +4241,7 @@ Object.assign(StageUI.prototype,{
    const line=v.mode==="review"?v.line:null;
    c.save();c.beginPath();c.rect(0,0,width,H);c.clip();
    V.draw(c,b,v.camera,width,H,{theme:p.theme,diagnostic:!line&&p.view==="diagnostic",realistic:v.mode==="replay"&&p.view==="realistic",showBoth:p.showBoth,showLegal:p.showLegal,
-     legalMoves:v.match.legal.moves,geometry:v.geometry,initialCount:v.match.setup.pieces.length,last:v.index?b.pieces.at(-1):null,showLast:v.mode==="replay",
+     legalMoves:v.match.legal.moves,geometry:v.geometry,initialCount:v.match.setup.pieces.length,last:v.index?b.pieces.at(-1):null,showLast:false,
      markers:v.markers,analysis:line?{move:line.coord,pv:line.pv,value:line.value,kind:v.selected==="played"?"played":"target"}:null,previewCount:v.previewCount});
    c.restore();
    if(v.menuOpen){
@@ -4234,7 +4343,7 @@ Object.assign(StageUI.prototype,{
    const a=this.g,p=this.p,half=(w-6)/2;
    for(let i=0;i<profiles.length;i++){
      const [id,label]=profiles[i];
-     this.button("review-profile-"+id,label,x+(i%2)*(half+6),497+Math.floor(i/2)*35,half,32,()=>v.setOption("profile",id),{active:v.profile===id,disabled:v.busy||v.legacy&&id!=="baseline",size:20});
+     this.button("review-profile-"+id,label,x+(i%2)*(half+6),492+Math.floor(i/2)*31,half,28,()=>v.setOption("profile",id),{active:v.profile===id,disabled:v.busy||v.legacy&&id!=="baseline",size:20});
    }
    if(v.busy){
      this.text(v.time+" ms per position · "+(v.clockout&&!v.legacy?"Clockout on":"Clockout off"),x,587,23,p.muted);
@@ -4327,18 +4436,21 @@ Object.assign(StageUI.prototype,{
    this.button("online-copy-link","Copy invite link",x+490,311,200,39,()=>o.copyCode(true));
    this.text("You are "+colour(s.seat)+" · "+s.settings.total+" pieces · "+colour(s.settings.first)+" starts",x,460,27,p.text);
    this.text(s.settings.tie?"Second player wins ties":"Ties are draws",x,495,24,p.muted);
-   this.heading(o.status||o.text,x,556,33);
+   this.heading(o.status||o.text,x,552,33);
+   if(o.connectionDetail)this.wrap(o.connectionDetail,x,575,1196,20,p.muted);
    this.button("online-cancel","Cancel room",x,625,260,54,()=>a.confirm("Leave this room?",()=>o.leave(),"Leave"));
   }else if(o.pending||o.running){
    this.heading(o.status||"Connecting…",42,260,37);
-   this.wrap("The free server may need around a minute to start after inactivity.",42,315,760,26,p.muted);
-   this.button("online-cancel","Back to menu",42,420,265,54,()=>o.leave());
+   this.wrap(o.connectionDetail||"Contacting the server.",42,315,1120,25,p.muted);
+   this.wrap("The free server may need around a minute to start after inactivity.",42,395,1120,23,p.muted);
+   this.button("online-cancel","Back to menu",42,470,265,54,()=>o.leave());
   }else if(o.resume){
    this.heading("Previous online session",42,245,35);
    this.text(o.resume.snapshot?.room?"Room "+o.resume.snapshot.room:"Connection not yet confirmed",42,295,30,p.text);
    this.wrap("Resume your seat on this device. If the server has restarted, your last received game can still be saved.",42,335,700,25,p.muted);
    this.button("online-resume","Resume online game",42,430,330,56,()=>o.resumeRoom(),{primary:true});
    this.button("online-discard","Discard session",390,430,265,56,()=>a.confirm("Discard this online session?",()=>o.discard(),"Discard"));
+   if(o.connectionDetail)this.wrap(o.connectionDetail,42,525,1196,24,p.muted);
   }else{
    this.textField("online-url","Server address",o.url,42,222,1196,48,v=>o.setUrl(v),"https://your-lateris-server.onrender.com");
    this.rect(42,300,582,350,p.surface,9,p.line);
@@ -4403,10 +4515,10 @@ Object.assign(StageUI.prototype,{
     this.text(colour(player)+" · "+(player===s.seat?"You":"Opponent")+(s.connected[player]&&!o.lost?"":" (away)"),x+31,220+player*37,23,p.text,{max:w-32});
    }
    if(o.lost)this.wrap(o.error,x,292,w,22,p.muted);
-   else if(!o.finished)this.wrap(o.connected?"Both players must be connected to play.":"Reconnecting to the server…",x,292,w,22,p.muted);
+   else if(!o.finished)this.wrap(o.connectionDetail||(o.connected?"Both players must be connected to play.":"Reconnecting to the server…"),x,292,w,21,p.muted);
    this.button("online-save","Save game",x,367,175,44,()=>o.save());
    this.button("online-export","Export record",x+185,367,175,44,()=>o.export());
-   this.button("online-resign","Resign",x,430,w,46,()=>a.confirm("Resign this game?",()=>o.act("resign"),"Resign"),{disabled:o.finished||o.lost||!o.connected||o.pending});
+   this.button("online-resign","Resign",x,430,w,46,()=>a.confirm("Resign this game?",()=>o.act("resign"),"Resign"),{disabled:o.finished||o.lost||!o.connected||o.pending||o.syncNeeded});
    this.button("online-leave",o.finished||o.lost?"Return to menu":"Leave room",x,493,w,46,()=>o.finished||o.lost?o.leave():a.confirm("Leave and keep your seat?",()=>o.leave(),"Leave"));
    this.wrap(o.finished||o.lost?"Open the saved game in the library to replay or review it.":"You can resume your seat from Online game until the room expires.",x,561,w,21,p.muted);
   }else if(page==="board"){
