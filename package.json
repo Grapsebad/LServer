@@ -1,0 +1,1 @@
+{"name":"lateris-private-rooms","version":"0.7.0","private":true,"description":"Lateris private online games","engines":{"node":">=22 <25"},"scripts":{"start":"node server.js","test":"node --test server.test.js"}}
