@@ -9,20 +9,58 @@ const fail=(code,message)=>Object.assign(new Error(message),{code});
 function createService(options={}){
  const instance=crypto.randomUUID(),rooms=new Map(),created=new Map(),limits=new Map();
  const pollMs=options.pollMs??20000,leaseMs=options.leaseMs??45000,waitingMs=options.waitingMs??10*60000,idleMs=options.idleMs??30*60000,finishedMs=options.finishedMs??10*60000,maxRooms=options.maxRooms??32,maxPlaying=options.maxPlaying??16,maxBoardBytes=options.maxBoardBytes??128*1024*1024;
+ const maxSpectators=options.maxSpectators??10,maxWatching=options.maxWatching??48;
  const now=options.now||Date.now;
+ const roomById=id=>typeof id==="string"?[...rooms.values()].find(r=>r.id===id):null;
+ const watcherCount=()=>[...rooms.values()].reduce((n,r)=>n+r.watchers.size,0);
+ const nameOf=s=>typeof s==="string"?Array.from(s.replace(/[\p{Cc}\p{Cf}]/gu," ").trim()).slice(0,40).join(""):"";
  let html=null;try{html=fs.readFileSync(path.join(__dirname,"index.html"));}catch{}
  const headers={"Access-Control-Allow-Origin":"*","Access-Control-Allow-Methods":"GET, POST, OPTIONS","Access-Control-Allow-Headers":"Content-Type","Cache-Control":"no-store","X-Content-Type-Options":"nosniff"};
  function send(res,status,data){if(res.destroyed||res.writableEnded)return;res.writeHead(status,{...headers,"Content-Type":"application/json; charset=utf-8"});res.end(JSON.stringify({...data,instance,protocol:1}));}
  function snapshot(r,seat){
-  return {room:r.code,id:r.id,created:r.created,revision:r.revision,settings:r.settings,seat,phase:r.phase,connected:r.seats.map(s=>!!s?.connected),moves:r.moves,scores:r.board?[...r.board.scores]:r.final?.scores??[0,0],turn:r.board?.turn??r.final?.turn??r.settings.first,outcome:r.board?.outcome()??r.final?.outcome??"ongoing",result:r.result};
+  return {room:seat===null?null:r.code,id:r.id,created:r.created,revision:r.revision,settings:r.settings,seat,spectators:r.watchers.size,spectatorLimit:maxSpectators,phase:r.phase,connected:r.seats.map(s=>!!s?.connected),moves:r.moves,scores:r.board?[...r.board.scores]:r.final?.scores??[0,0],turn:r.board?.turn??r.final?.turn??r.settings.first,outcome:r.board?.outcome()??r.final?.outcome??"ongoing",result:r.result};
  }
  function finishWait(r,p,error=null){const s=r.seats[p],w=s?.wait;if(!w)return;
   s.wait=null;clearTimeout(w.timer);
   send(w.res,error?409:200,error?{ok:false,error: error.code,message:error.message}:{ok:true,state:snapshot(r,p)});
  }
- function bump(r){r.revision++;for(let p=0;p<2;p++)finishWait(r,p);}
+ function finishWatch(r,w,error=null){const pending=w.wait;if(!pending)return;
+  w.wait=null;clearTimeout(pending.timer);
+  send(pending.res,error?409:200,error?{ok:false,error:error.code,message:error.message}:{ok:true,state:snapshot(r,null)});
+ }
+ function bump(r){r.revision++;for(let p=0;p<2;p++)finishWait(r,p);for(const w of r.watchers.values())finishWatch(r,w);}
+ function removeWatcher(r,key,error=null){const w=r.watchers.get(key);if(!w)return;r.watchers.delete(key);finishWatch(r,w,error||fail("watch_expired","Your spectator session has ended."));}
+ function watchingRoom(d){const r=roomById(d.roomId);if(!r)throw fail("room_unavailable","Room not found or expired.");return r;}
+ function listRooms(){return [...rooms.values()].sort((a,b)=>a.created-b.created).map(r=>({
+  id:r.id,name:r.settings.name,public:r.settings.public,allowSpectators:r.settings.allowSpectators,total:r.settings.total,
+  phase:r.phase,ply:r.moves.length,seats:r.seats.filter(Boolean).length,connected:r.seats.filter(s=>s?.connected).length,
+  spectators:r.watchers.size,spectatorLimit:maxSpectators,canJoin:r.phase==="waiting"&&!!r.seats[r.settings.hostColor]?.connected
+ }));}
+ function watchCommand(d,res){
+  const r=watchingRoom(d);
+  if(!r.settings.allowSpectators)throw fail("watch_disabled","Spectators are not allowed in this room.");
+  const respondWatch=()=>send(res,200,{ok:true,state:snapshot(r,null)});
+  let w=r.watchers.get(d.token);
+  if(d.type==="watch"){
+   if(created.has(d.token))throw fail("token_in_use","This device token is already in use by a player.");
+   if(!w){
+    if(r.watchers.size>=maxSpectators||watcherCount()>=maxWatching)throw fail("spectators_full","Spectator limit reached. Try again later.");
+    w={seen:now(),wait:null};r.watchers.set(d.token,w);
+   }
+   w.seen=now();return respondWatch();
+  }
+  if(d.type==="watch_leave"){removeWatcher(r,d.token);return send(res,200,{ok:true});}
+  if(!w)throw fail("watch_expired","Spectator connection expired. Rejoin to continue watching.");
+  if(!Number.isSafeInteger(d.since)||d.since<0)throw fail("bad_request","Invalid revision.");
+  w.seen=now();
+  if(d.since!==r.revision||r.phase==="finished")return respondWatch();
+  finishWatch(r,w);
+  const pending={res,timer:null};w.wait=pending;
+  pending.timer=setTimeout(()=>finishWatch(r,w),pollMs);
+  res.on("close",()=>{if(w.wait===pending){clearTimeout(pending.timer);w.wait=null;}});
+ }
  function touch(r,p){const s=r.seats[p];s.seen=now();if(!s.connected){s.connected=true;bump(r);}}
- function drop(r,reason){rooms.delete(r.code);for(const s of r.seats)if(s)created.delete(s.token);for(let p=0;p<2;p++)finishWait(r,p,fail("room_unavailable",reason));}
+ function drop(r,reason){rooms.delete(r.code);for(const s of r.seats)if(s)created.delete(s.token);for(let p=0;p<2;p++)finishWait(r,p,fail("room_unavailable",reason));for(const key of r.watchers.keys())removeWatcher(r,key,fail("room_unavailable",reason));}
  function finish(r,reason,winner){r.phase="finished";r.result={reason,winner};r.final={scores:[...r.board.scores],turn:r.board.turn,outcome:r.board.outcome()};r.board=null;r.activity=now();bump(r);}
  function sweep(){
   const t=now();
@@ -32,6 +70,7 @@ function createService(options={}){
    let changed=false;
    for(let p=0;p<2;p++){const s=r.seats[p];if(s?.connected&&t-s.seen>leaseMs){s.connected=false;changed=true;}}
    if(changed)bump(r);
+   for(const [key,w] of r.watchers)if(t-w.seen>leaseMs)removeWatcher(r,key);
   }
   for(const [ip,b] of limits)if(t-b.start>60000)limits.delete(ip);
  }
@@ -49,23 +88,35 @@ function createService(options={}){
  function command(d,res){
   if(!d||typeof d!=="object"||Array.isArray(d)||typeof d.token!=="string"||!tokenRE.test(d.token))throw fail("bad_request","Invalid request or seat token.");
   if(d.instance&&d.instance!==instance)throw fail("server_restarted","The server has restarted. This room is no longer available.");
+  if(d.type==="list")return send(res,200,{ok:true,rooms:listRooms()});
+  if(["watch","watch_poll","watch_leave"].includes(d.type))return watchCommand(d,res);
+  // A watcher credential is never usable as a playing credential.
+  if([...rooms.values()].some(r=>r.watchers.has(d.token)))throw fail("read_only","Spectators cannot act as players.");
   if(d.type==="create"){
    const prior=created.get(d.token);
    if(prior&&rooms.has(prior.code)){const p=prior.seats.findIndex(s=>s?.token===d.token);touch(prior,p);return respond(res,prior,p);}
    if(!validSettings(d.settings))throw fail("bad_settings","Choose a valid even game length and starting options.");
    if(rooms.size>=maxRooms)throw fail("server_full","The server is full. Try again later.");
    let code;do{code=randomCode();}while(rooms.has(code));
-   const s=d.settings,settings={total:s.total,first:s.first,tie:s.tie,hostColor:s.hostColor};
-   const r={code,id:crypto.randomUUID(),created:now(),activity:now(),revision:1,settings,seats:[null,null],phase:"waiting",moves:[],board:null,result:null};
+   const s=d.settings,settings={total:s.total,first:s.first,tie:s.tie,hostColor:s.hostColor,name:nameOf(s.name),public:s.public===true,allowSpectators:s.allowSpectators===true};
+   const r={code,id:crypto.randomUUID(),created:now(),activity:now(),revision:1,settings,seats:[null,null],watchers:new Map(),phase:"waiting",moves:[],board:null,result:null};
    r.seats[s.hostColor]=newSeat(d.token);rooms.set(code,r);created.set(d.token,r);return respond(res,r,s.hostColor);
   }
   if(d.type==="join"){
    if(d.instance&&d.instance!==instance)throw fail("server_restarted","The server has restarted. This room is no longer available.");
-   if(typeof d.room!=="string"||!codeRE.test(d.room))throw fail("bad_room","Enter a valid eight-character room code.");
-   const r=rooms.get(d.room);if(!r)throw fail("room_unavailable","Room not found or expired.");
+   let r;
+   if(d.roomId!==undefined){
+    r=roomById(d.roomId);if(!r)throw fail("room_unavailable","Room not found or expired.");
+    if(d.room!==undefined&&d.room!==r.code)throw fail("bad_code","The code does not match this room.");
+    if(!r.settings.public&&d.room!==r.code)throw fail("code_required","Enter the private room's code.");
+   }else{
+    if(typeof d.room!=="string"||!codeRE.test(d.room))throw fail("bad_room","Enter a valid eight-character room code.");
+    r=rooms.get(d.room);if(!r)throw fail("room_unavailable","Room not found or expired.");
+   }
    const p=r.seats.findIndex(s=>s?.token===d.token);
    if(p>=0){touch(r,p);return respond(res,r,p);}
    if(r.phase!=="waiting")throw fail("room_full","Both seats in this room are taken.");
+   if(d.roomId!==undefined&&!r.seats[r.settings.hostColor]?.connected)throw fail("host_away","The host is away. Refresh the room list.");
    if(created.has(d.token))throw fail("token_in_use","This device token is already in use.");
    const active=[...rooms.values()].filter(r=>r.board&&r.phase==="playing");
    // The unchanged dense engine has eight byte arrays and three Int32
@@ -115,7 +166,7 @@ function createService(options={}){
  const server=http.createServer(async(req,res)=>{
   try{
    if(req.method==="OPTIONS"){res.writeHead(204,headers);return res.end();}
-   if(req.method==="GET"&&req.url==="/health")return send(res,200,{ok:true,service:"lateris"});
+   if(req.method==="GET"&&req.url==="/health")return send(res,200,{ok:true,service:"lateris",features:{roomList:true,spectators:true}});
    if(req.method==="GET"&&(req.url==="/"||req.url?.startsWith("/?"))&&html){res.writeHead(200,{"Content-Type":"text/html; charset=utf-8","Cache-Control":"no-cache","X-Content-Type-Options":"nosniff"});return res.end(html);}
    if(req.method!=="POST"||req.url!=="/api/v1")return send(res,404,{ok:false,error:"not_found",message:"Lateris endpoint not found."});
    // Bounded request sizes and per-IP request rates. No accounts or secrets in URLs.
