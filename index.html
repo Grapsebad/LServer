@@ -2911,6 +2911,7 @@ g.LaterisStageRecord={RecordView,WIDTH,profiles,value,difference};
 (function(g){
 const C=LaterisCore,S=LaterisSession,V=LaterisPresentation;
 const codeRE=/^[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{8}$/;
+const DEFAULT_SERVER="https://laterisserver.onrender.com";
 const tokenRE=/^[0-9a-f]{32,64}$/;
 const terminalErrors=new Set(["room_unavailable","server_restarted","not_seated"]);
 const colour=p=>p===0?"Red":"White";
@@ -2920,6 +2921,21 @@ function endpoint(value){
  if(u.username||u.password||u.search||u.hash||u.pathname!=="/")throw Error("Enter the server's base address, without a path.");
  if(u.protocol!=="https:"&&!(u.protocol==="http:"&&["localhost","127.0.0.1","[::1]"].includes(u.hostname)))throw Error("Use an HTTPS server address (HTTP is allowed for local testing).");
  return u.origin;
+}
+function defaultEndpoint(){
+ // A development server on loopback still works without configuration.
+ try{const u=new URL(location.href);if(["localhost","127.0.0.1","[::1]"].includes(u.hostname)&&["http:","https:"].includes(u.protocol))return endpoint(u.origin);}catch{}
+ return DEFAULT_SERVER;
+}
+function inviteLink(server,code){
+ server=endpoint(server);
+ let page;try{page=new URL(location.href);if(!["https:","http:"].includes(page.protocol))throw Error();}catch{page=new URL(server+"/");}
+ page.search="";page.hash="";
+ page.searchParams.set("room",code);
+ // Room codes are scoped to a server. Always include it so a recipient's
+ // saved server preference cannot route this invitation elsewhere.
+ page.searchParams.set("server",server);
+ return page.href;
 }
 function token(){return Array.from(crypto.getRandomValues(new Uint8Array(24)),b=>b.toString(16).padStart(2,"0")).join("");}
 function delay(ms){return new Promise(resolve=>setTimeout(resolve,ms));}
@@ -2935,10 +2951,19 @@ class Online{
   this.draft={total:60,first:"1",tie:false,seat:"0",name:"",public:false,allowSpectators:false};this.code="";
   this.rooms=[];this.listPage=0;this.listLoading=false;this.listStatus="";this.refreshUntil=0;this.listTimer=null;this.listInstance=null;this.privateRoom=null;
   this.spectatorLive=false;
-  let origin="";try{origin=endpoint(location.origin);}catch{}
-  this.url=game.store.read("onlineEndpoint",origin)||origin;
-  // A shared link contains only the room code, never a seat credential.
-  try{const c=new URL(location.href).searchParams.get("room")?.toUpperCase();if(codeRE.test(c||""))this.code=c;}catch{}
+  const fallback=defaultEndpoint();
+  this.url=fallback;
+  try{this.url=endpoint(game.store.read("onlineEndpoint",fallback)||fallback);}catch{}
+  // An invitation prefills the code and its server, without joining or
+  // changing credentials for an existing resumable seat.
+  try{
+   const page=new URL(location.href),c=page.searchParams.get("room")?.toUpperCase();
+   if(codeRE.test(c||"")){
+    const supplied=page.searchParams.get("server");
+    const target=supplied?endpoint(supplied):fallback;
+    this.url=target;this.code=c;
+   }
+  }catch{}
   this.resume=game.store.read("onlineResume",null);
   if(this.resume&&(!tokenRE.test(this.resume.token||"")||typeof this.resume.url!=="string"))this.resume=null;
  }
@@ -2982,7 +3007,7 @@ class Online{
   try{
    let res;
    try{
-    res=await fetch(url+path,{method:body?"POST":"GET",...(body?{headers:{"Content-Type":"application/json"},body:JSON.stringify(body)}:{}),cache:"no-store",signal:ctrl.signal});
+    res=await fetch(url+path,{method:body?"POST":"GET",...(body?{headers:{"Content-Type":"application/json"},body:JSON.stringify(body)}:{}),cache:"no-store",credentials:"omit",referrerPolicy:"no-referrer",signal:ctrl.signal});
    }catch(e){
     if(expired)throw problem("timeout","The request timed out.");
     if(ctrl.signal.aborted)throw problem("cancelled","The request was cancelled.");
@@ -3274,7 +3299,7 @@ class Online{
  }
  async copyCode(link=false){
   const code=this.state?.room;if(!code)return;
-  const value=link?this.desc.url+"/?room="+code:code;
+  const value=link?inviteLink(this.desc.url,code):code;
   try{await navigator.clipboard.writeText(value);this.g.flash(link?"Invite link copied.":"Room code copied.");}catch{this.g.flash("Share room code "+code+" and the server address.");}
  }
 }
@@ -3829,7 +3854,7 @@ class StageUI{
   this.button("library","Game library",x,y,w,49,()=>a.openLibrary(),{align:"left",size:30});y+=57;
   this.button("settings","Settings",x,y,228,50,()=>a.openSettings(),{size:26});
   this.button("fullscreen","Fullscreen",x+246,y,228,50,()=>this.input.fullscreen(),{size:26});
-  this.text("v0.8",42,680,20,p.muted);
+  this.text("v0.8.1",42,680,20,p.muted);
  }
  setup(){
   const a=this.g,d=a.draft,p=this.p;
